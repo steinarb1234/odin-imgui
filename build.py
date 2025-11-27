@@ -17,8 +17,8 @@ import random
 # @CONFIGURE: Must be key into below table
 # Note that the backend files and examples may also have to be updated, if you use these.
 git_heads = {
-	"imgui": "v1.92.1-docking",
-	"dear_bindings": "DearBindings_v0.16_ImGui_v1.92.1-docking",
+	"imgui": "v1.92.4-docking",
+	"dear_bindings": "2b12a29",
 }
 
 # Note - tested with Odin version `dev-2025-07`

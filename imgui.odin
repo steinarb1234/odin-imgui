@@ -33,8 +33,8 @@ CHECKVERSION :: proc() {
 // DEFINES
 ////////////////////////////////////////////////////////////
 
-VERSION                      :: "1.92.1"
-VERSION_NUM                  :: 19210
+VERSION                      :: "1.92.4"
+VERSION_NUM                  :: 19240
 PAYLOAD_TYPE_COLOR_3F        :: "_COL3F" // float[3]: Standard type for colors, without alpha. User code may use this type.
 PAYLOAD_TYPE_COLOR_4F        :: "_COL4F" // float[4]: Standard type for colors. User code may use this type.
 UNICODE_CODEPOINT_INVALID    :: 0xFFFD   // Invalid Unicode code point (standard value).
@@ -83,7 +83,7 @@ WindowFlags_NoDecoration :: WindowFlags{.NoTitleBar,.NoResize,.NoScrollbar,.NoCo
 WindowFlags_NoInputs     :: WindowFlags{.NoMouseInputs,.NoNavInputs,.NoNavFocus}
 
 // Flags for ImGui::BeginChild()
-// (Legacy: bit 0 must always correspond to ImGuiChildFlags_Borders to be backward compatible with old API using 'bool border = false'.
+// (Legacy: bit 0 must always correspond to ImGuiChildFlags_Borders to be backward compatible with old API using 'bool border = false'.)
 // About using AutoResizeX/AutoResizeY flags:
 // - May be combined with SetNextWindowSizeConstraints() to set a min/max size for each axis (see "Demo->Child->Auto-resize with Constraints").
 // - Size measurement for a given axis is only performed when the child window is within visible boundaries, or is just appearing.
@@ -150,6 +150,14 @@ InputTextFlag :: enum c.int {
 	CallbackCharFilter = 21, // Callback on character inputs to replace or discard them. Modify 'EventChar' to replace or discard, or return 1 in callback to discard.
 	CallbackResize     = 22, // Callback on buffer capacity changes request (beyond 'buf_size' parameter value), allowing the string to grow. Notify when the string wants to be resized (for string types which hold a cache of their Size). You will be provided a new BufSize in the callback and NEED to honor it. (see misc/cpp/imgui_stdlib.h for an example of using this)
 	CallbackEdit       = 23, // Callback on any edit. Note that InputText() already returns true on edit + you can always use IsItemEdited(). The callback is useful to manipulate the underlying buffer while focus is active.
+	// Multi-line Word-Wrapping [BETA]
+	// - Not well tested yet. Please report any incorrect cursor movement, selection behavior etc. bug to https://github.com/ocornut/imgui/issues/3237.
+	// - Wrapping style is not ideal. Wrapping of long words/sections (e.g. words larger than total available width) may be particularly unpleasing.
+	// - Wrapping width needs to always account for the possibility of a vertical scrollbar.
+	// - It is much slower than regular text fields.
+	//   Ballpark estimate of cost on my 2019 desktop PC: for a 100 KB text buffer: +~0.3 ms (Optimized) / +~1.0 ms (Debug build).
+	//   The CPU cost is very roughly proportional to text length, so a 10 KB buffer should cost about ten times less.
+	WordWrap = 24, // InputTextMultine(): word-wrap lines that are too long.
 }
 
 
@@ -215,6 +223,7 @@ SelectableFlag :: enum c.int {
 	Disabled          = 3, // Cannot be selected, display grayed out text
 	AllowOverlap      = 4, // (WIP) Hit testing to allow subsequent widgets to overlap this one
 	Highlight         = 5, // Make the item be displayed as if it is hovered
+	SelectOnNav       = 6, // Auto-select when moved into, unless Ctrl is held. Automatic when in a BeginMultiSelect() block.
 }
 
 
@@ -243,12 +252,14 @@ TabBarFlag :: enum c.int {
 	NoTabListScrollingButtons    = 4, // Disable scrolling buttons (apply when fitting policy is ImGuiTabBarFlags_FittingPolicyScroll)
 	NoTooltip                    = 5, // Disable tooltips when hovering a tab
 	DrawSelectedOverline         = 6, // Draw selected overline markers over selected tab
-	FittingPolicyResizeDown      = 7, // Resize tabs when they don't fit
-	FittingPolicyScroll          = 8, // Add scroll buttons when tabs don't fit
+	// Fitting/Resize policy
+	FittingPolicyMixed  = 7, // Shrink down tabs when they don't fit, until width is style.TabMinWidthShrink, then enable scrolling buttons.
+	FittingPolicyShrink = 8, // Shrink down tabs when they don't fit
+	FittingPolicyScroll = 9, // Enable scrolling buttons when tabs don't fit
 }
 
-TabBarFlags_FittingPolicyMask_    :: TabBarFlags{.FittingPolicyResizeDown,.FittingPolicyScroll}
-TabBarFlags_FittingPolicyDefault_ :: TabBarFlags{.FittingPolicyResizeDown}
+TabBarFlags_FittingPolicyMask_    :: TabBarFlags{.FittingPolicyMixed,.FittingPolicyShrink,.FittingPolicyScroll}
+TabBarFlags_FittingPolicyDefault_ :: TabBarFlags{.FittingPolicyMixed}
 
 // Flags for ImGui::BeginTabItem()
 TabItemFlags :: bit_set[TabItemFlag; c.int]
@@ -626,10 +637,11 @@ BackendFlag :: enum c.int {
 	HasSetMousePos       = 2, // Backend Platform supports io.WantSetMousePos requests to reposition the OS mouse position (only used if io.ConfigNavMoveSetMousePos is set).
 	RendererHasVtxOffset = 3, // Backend Renderer supports ImDrawCmd::VtxOffset. This enables output of large meshes (64K+ vertices) while still using 16-bit indices.
 	RendererHasTextures  = 4, // Backend Renderer supports ImTextureData requests to create/update/destroy textures. This enables incremental texture updates and texture reloads. See https://github.com/ocornut/imgui/blob/master/docs/BACKENDS.md for instructions on how to upgrade your custom backend.
-	// [BETA] Viewports
-	PlatformHasViewports    = 10, // Backend Platform supports multiple viewports.
-	HasMouseHoveredViewport = 11, // Backend Platform supports calling io.AddMouseViewportEvent() with the viewport under the mouse. IF POSSIBLE, ignore viewports with the ImGuiViewportFlags_NoInputs flag (Win32 backend, GLFW 3.30+ backend can do this, SDL backend cannot). If this cannot be done, Dear ImGui needs to use a flawed heuristic to find the viewport under.
-	RendererHasViewports    = 12, // Backend Renderer supports multiple viewports.
+	// [BETA] Multi-Viewports
+	RendererHasViewports    = 10, // Backend Renderer supports multiple viewports.
+	PlatformHasViewports    = 11, // Backend Platform supports multiple viewports.
+	HasMouseHoveredViewport = 12, // Backend Platform supports calling io.AddMouseViewportEvent() with the viewport under the mouse. IF POSSIBLE, ignore viewports with the ImGuiViewportFlags_NoInputs flag (Win32 backend, GLFW 3.30+ backend can do this, SDL backend cannot). If this cannot be done, Dear ImGui needs to use a flawed heuristic to find the viewport under.
+	HasParentViewport       = 13, // Backend Platform supports honoring viewport->ParentViewport/ParentViewportId value, by applying the corresponding parent/child relation at the Platform level.
 }
 
 
@@ -691,6 +703,7 @@ Col :: enum c.int {
 	TextSelectedBg,            // Selected text inside an InputText
 	TreeLines,                 // Tree node hierarchy outlines when using ImGuiTreeNodeFlags_DrawLines
 	DragDropTarget,            // Rectangle highlighting a drop target
+	UnsavedMarker,             // Unsaved Document marker (in window title and tabs)
 	NavCursor,                 // Color of keyboard/gamepad navigation cursor/rectangle, when visible
 	NavWindowingHighlight,     // Highlight window when using CTRL+TAB
 	NavWindowingDimBg,         // Darken/colorize entire screen behind the CTRL+TAB window list, when active
@@ -728,11 +741,14 @@ StyleVar :: enum c.int {
 	CellPadding,                 // ImVec2    CellPadding
 	ScrollbarSize,               // float     ScrollbarSize
 	ScrollbarRounding,           // float     ScrollbarRounding
+	ScrollbarPadding,            // float     ScrollbarPadding
 	GrabMinSize,                 // float     GrabMinSize
 	GrabRounding,                // float     GrabRounding
 	ImageBorderSize,             // float     ImageBorderSize
 	TabRounding,                 // float     TabRounding
 	TabBorderSize,               // float     TabBorderSize
+	TabMinWidthBase,             // float     TabMinWidthBase
+	TabMinWidthShrink,           // float     TabMinWidthShrink
 	TabBarBorderSize,            // float     TabBarBorderSize
 	TabBarOverlineSize,          // float     TabBarOverlineSize
 	TableAngledHeadersAngle,     // float     TableAngledHeadersAngle
@@ -997,6 +1013,13 @@ TableBgTarget :: enum c.int {
 	RowBg1, // Set row background color 1 (generally used for selection marking)
 	CellBg, // Set cell background color (top-most color)
 }
+
+// Flags for ImGuiListClipper (currently not fully exposed in function calls: a future refactor will likely add this to ImGuiListClipper::Begin function equivalent)
+ListClipperFlags :: bit_set[ListClipperFlag; c.int]
+ListClipperFlag :: enum c.int {
+	NoSetTableRowCounters = 0, // [Internal] Disabled modifying table row counters. Avoid assumption that 1 clipper item == 1 table row.
+}
+
 
 // Flags for BeginMultiSelect()
 MultiSelectFlags :: bit_set[MultiSelectFlag; c.int]
@@ -1329,12 +1352,15 @@ Style :: struct {
 	ColumnsMinSpacing:                f32,           // Minimum horizontal spacing between two columns. Preferably > (FramePadding.x + 1).
 	ScrollbarSize:                    f32,           // Width of the vertical scrollbar, Height of the horizontal scrollbar.
 	ScrollbarRounding:                f32,           // Radius of grab corners for scrollbar.
+	ScrollbarPadding:                 f32,           // Padding of scrollbar grab within its frame (same for both axises).
 	GrabMinSize:                      f32,           // Minimum width/height of a grab box for slider/scrollbar.
 	GrabRounding:                     f32,           // Radius of grabs corners rounding. Set to 0.0f to have rectangular slider grabs.
 	LogSliderDeadzone:                f32,           // The size in pixels of the dead-zone around zero on logarithmic sliders that cross zero.
 	ImageBorderSize:                  f32,           // Thickness of border around Image() calls.
 	TabRounding:                      f32,           // Radius of upper corners of a tab. Set to 0.0f to have rectangular tabs.
 	TabBorderSize:                    f32,           // Thickness of border around tabs.
+	TabMinWidthBase:                  f32,           // Minimum tab width, to make tabs larger than their contents. TabBar buttons are not affected.
+	TabMinWidthShrink:                f32,           // Minimum tab width after shrinking, when using ImGuiTabBarFlags_FittingPolicyMixed policy.
 	TabCloseButtonMinWidthSelected:   f32,           // -1: always visible. 0.0f: visible when hovered. >0.0f: visible when hovered if minimum width.
 	TabCloseButtonMinWidthUnselected: f32,           // -1: always visible. 0.0f: visible when hovered. >0.0f: visible when hovered if minimum width. FLT_MAX: never show close button when unselected.
 	TabBarBorderSize:                 f32,           // Thickness of tab-bar separator, which takes on the tab active color to denote focus.
@@ -1352,6 +1378,7 @@ Style :: struct {
 	SeparatorTextPadding:             Vec2,          // Horizontal offset of text from each edge of the separator + spacing on other axis. Generally small values. .y is recommended to be == FramePadding.y.
 	DisplayWindowPadding:             Vec2,          // Apply to regular windows: amount which we enforce to keep visible when moving near edges of your screen.
 	DisplaySafeAreaPadding:           Vec2,          // Apply to every windows, menus, popups, tooltips: amount where we avoid displaying contents. Adjust if you cannot see the edges of your screen (e.g. on a TV where scaling has not been configured).
+	DockingNodeHasCloseButton:        bool,          // Docking node has their own CloseButton() to close all docked windows.
 	DockingSeparatorSize:             f32,           // Thickness of resizing border between docked windows
 	MouseCursorScale:                 f32,           // Scale software rendered mouse cursor (when io.MouseDrawCursor is enabled). We apply per-monitor DPI scaling over this scale. May be removed later.
 	AntiAliasedLines:                 bool,          // Enable anti-aliased lines/borders. Disable if you are really tight on CPU/GPU. Latched at the beginning of the frame (copied to ImDrawList).
@@ -1410,10 +1437,11 @@ IO :: struct {
 	ConfigDockingAlwaysTabBar:       bool, // = false          // [BETA] [FIXME: This currently creates regression with auto-sizing and general overhead] Make every single floating window display within a docking node.
 	ConfigDockingTransparentPayload: bool, // = false          // [BETA] Make window or viewport transparent when docking and only display docking boxes on the target viewport. Useful if rendering of multiple viewport cannot be synced. Best used with ConfigViewportsNoAutoMerge.
 	// Viewport options (when ImGuiConfigFlags_ViewportsEnable is set)
-	ConfigViewportsNoAutoMerge:     bool, // = false;         // Set to make all floating imgui windows always create their own viewport. Otherwise, they are merged into the main host viewports when overlapping it. May also set ImGuiViewportFlags_NoAutoMerge on individual viewport.
-	ConfigViewportsNoTaskBarIcon:   bool, // = false          // Disable default OS task bar icon flag for secondary viewports. When a viewport doesn't want a task bar icon, ImGuiViewportFlags_NoTaskBarIcon will be set on it.
-	ConfigViewportsNoDecoration:    bool, // = true           // Disable default OS window decoration flag for secondary viewports. When a viewport doesn't want window decorations, ImGuiViewportFlags_NoDecoration will be set on it. Enabling decoration can create subsequent issues at OS levels (e.g. minimum window size).
-	ConfigViewportsNoDefaultParent: bool, // = false          // Disable default OS parenting to main viewport for secondary viewports. By default, viewports are marked with ParentViewportId = <main_viewport>, expecting the platform backend to setup a parent/child relationship between the OS windows (some backend may ignore this). Set to true if you want the default to be 0, then all viewports will be top-level OS windows.
+	ConfigViewportsNoAutoMerge:                 bool, // = false;         // Set to make all floating imgui windows always create their own viewport. Otherwise, they are merged into the main host viewports when overlapping it. May also set ImGuiViewportFlags_NoAutoMerge on individual viewport.
+	ConfigViewportsNoTaskBarIcon:               bool, // = false          // Disable default OS task bar icon flag for secondary viewports. When a viewport doesn't want a task bar icon, ImGuiViewportFlags_NoTaskBarIcon will be set on it.
+	ConfigViewportsNoDecoration:                bool, // = true           // Disable default OS window decoration flag for secondary viewports. When a viewport doesn't want window decorations, ImGuiViewportFlags_NoDecoration will be set on it. Enabling decoration can create subsequent issues at OS levels (e.g. minimum window size).
+	ConfigViewportsNoDefaultParent:             bool, // = true           // When false: set secondary viewports' ParentViewportId to main viewport ID by default. Expects the platform backend to setup a parent/child relationship between the OS windows based on this value. Some backend may ignore this. Set to true if you want viewports to automatically be parent of main viewport, otherwise all viewports will be top-level OS windows.
+	ConfigViewportsPlatformFocusSetsImGuiFocus: bool, //= true // When a platform window is focused (e.g. using Alt+Tab, clicking Platform Title Bar), apply corresponding focus on imgui windows (may clear focus/active id from imgui windows location in other platform windows). In principle this is better enabled but we provide an opt-out, because some Linux window managers tend to eagerly focus windows (e.g. on mouse hover, or even a simple window pos/size change).
 	// DPI/Scaling options
 	// This may keep evolving during 1.92.x releases. Expect some turbulence.
 	ConfigDpiScaleFonts:     bool, // = false          // [EXPERIMENTAL] Automatically overwrite style.FontScaleDpi when Monitor DPI changes. This will scale fonts but _NOT_ scale sizes/padding for now.
@@ -1459,7 +1487,7 @@ IO :: struct {
 	// Option to enable various debug tools showing buttons that will call the IM_DEBUG_BREAK() macro.
 	// - The Item Picker tool will be available regardless of this being enabled, in order to maximize its discoverability.
 	// - Requires a debugger being attached, otherwise IM_DEBUG_BREAK() options will appear to crash your application.
-	//   e.g. io.ConfigDebugIsDebuggerPresent = ::IsDebuggerPresent() on Win32, or refer to ImOsIsDebuggerPresent() imgui_test_engine/imgui_te_utils.cpp for a Unix compatible version).
+	//   e.g. io.ConfigDebugIsDebuggerPresent = ::IsDebuggerPresent() on Win32, or refer to ImOsIsDebuggerPresent() imgui_test_engine/imgui_te_utils.cpp for a Unix compatible version.
 	ConfigDebugIsDebuggerPresent: bool, // = false          // Enable various tools calling IM_DEBUG_BREAK().
 	// Tools to detect code submitting items with conflicting/duplicate IDs
 	// - Code should use PushID()/PopID() in loops, or append "##xx" to same-label identifiers.
@@ -1509,12 +1537,12 @@ IO :: struct {
 	MouseWheelH:          f32,         // Mouse wheel Horizontal. >0 scrolls Left, <0 scrolls Right. Most users don't have a mouse with a horizontal wheel, may not be filled by all backends.
 	MouseSource:          MouseSource, // Mouse actual input peripheral (Mouse/TouchScreen/Pen).
 	MouseHoveredViewport: ID,          // (Optional) Modify using io.AddMouseViewportEvent(). With multi-viewports: viewport the OS mouse is hovering. If possible _IGNORING_ viewports with the ImGuiViewportFlags_NoInputs flag is much better (few backends can handle that). Set io.BackendFlags |= ImGuiBackendFlags_HasMouseHoveredViewport if you can provide this info. If you don't imgui will infer the value using the rectangles and last focused time of the viewports it knows about (ignoring other OS windows).
-	KeyCtrl:              bool,        // Keyboard modifier down: Control
+	KeyCtrl:              bool,        // Keyboard modifier down: Ctrl (non-macOS), Cmd (macOS)
 	KeyShift:             bool,        // Keyboard modifier down: Shift
 	KeyAlt:               bool,        // Keyboard modifier down: Alt
-	KeySuper:             bool,        // Keyboard modifier down: Cmd/Super/Windows
+	KeySuper:             bool,        // Keyboard modifier down: Windows/Super (non-macOS), Ctrl (macOS)
 	// Other state maintained from data above + IO function calls
-	KeyMods:                          KeyChord,                    // Key mods flags (any of ImGuiMod_Ctrl/ImGuiMod_Shift/ImGuiMod_Alt/ImGuiMod_Super flags, same as io.KeyCtrl/KeyShift/KeyAlt/KeySuper but merged into flags. Read-only, updated by NewFrame()
+	KeyMods:                          KeyChord,                    // Key mods flags (any of ImGuiMod_Ctrl/ImGuiMod_Shift/ImGuiMod_Alt/ImGuiMod_Super flags, same as io.KeyCtrl/KeyShift/KeyAlt/KeySuper but merged into flags). Read-only, updated by NewFrame()
 	KeysData:                         [Key.NamedKey_COUNT]KeyData, // Key state for all known keys. MUST use 'key - ImGuiKey_NamedKey_BEGIN' as index. Use IsKeyXXX() functions to access this.
 	WantCaptureMouseUnlessPopupClose: bool,                        // Alternative to WantCaptureMouse: (WantCaptureMouse == true && WantCaptureMouseUnlessPopupClose == false) when a click over void is expected to close a popup.
 	MousePosPrev:                     Vec2,                        // Previous mouse position (note that MouseDelta is not necessary == MousePos-MousePosPrev, in case either position is invalid)
@@ -1564,10 +1592,10 @@ InputTextCallbackData :: struct {
 	EventKey:       Key,     // Key pressed (Up/Down/TAB)            // Read-only    // [Completion,History]
 	Buf:            cstring, // Text buffer                          // Read-write   // [Resize] Can replace pointer / [Completion,History,Always] Only write to pointed data, don't replace the actual pointer!
 	BufTextLen:     c.int,   // Text length (in bytes)               // Read-write   // [Resize,Completion,History,Always] Exclude zero-terminator storage. In C land: == strlen(some_text), in C++ land: string.length()
-	BufSize:        c.int,   // Buffer size (in bytes) = capacity+1  // Read-only    // [Resize,Completion,History,Always] Include zero-terminator storage. In C land == ARRAYSIZE(my_char_array), in C++ land: string.capacity()+1
+	BufSize:        c.int,   // Buffer size (in bytes) = capacity+1  // Read-only    // [Resize,Completion,History,Always] Include zero-terminator storage. In C land: == ARRAYSIZE(my_char_array), in C++ land: string.capacity()+1
 	BufDirty:       bool,    // Set if you modify Buf/BufTextLen!    // Write        // [Completion,History,Always]
 	CursorPos:      c.int,   //                                      // Read-write   // [Completion,History,Always]
-	SelectionStart: c.int,   //                                      // Read-write   // [Completion,History,Always] == to SelectionEnd when no selection)
+	SelectionStart: c.int,   //                                      // Read-write   // [Completion,History,Always] == to SelectionEnd when no selection
 	SelectionEnd:   c.int,   //                                      // Read-write   // [Completion,History,Always]
 }
 
@@ -1678,14 +1706,15 @@ Storage :: struct {
 // - User code submit visible elements.
 // - The clipper also handles various subtleties related to keyboard/gamepad navigation, wrapping etc.
 ListClipper :: struct {
-	Ctx:              ^Context, // Parent UI context
-	DisplayStart:     c.int,    // First item to display, updated by each call to Step()
-	DisplayEnd:       c.int,    // End of items to display (exclusive)
-	ItemsCount:       c.int,    // [Internal] Number of items
-	ItemsHeight:      f32,      // [Internal] Height of item after a first step and item submission can calculate it
-	StartPosY:        f64,      // [Internal] Cursor position at the time of Begin() or after table frozen rows are all processed
-	StartSeekOffsetY: f64,      // [Internal] Account for frozen rows in a table and initial loss of precision in very large windows.
-	TempData:         rawptr,   // [Internal] Internal data
+	Ctx:              ^Context,         // Parent UI context
+	DisplayStart:     c.int,            // First item to display, updated by each call to Step()
+	DisplayEnd:       c.int,            // End of items to display (exclusive)
+	ItemsCount:       c.int,            // [Internal] Number of items
+	ItemsHeight:      f32,              // [Internal] Height of item after a first step and item submission can calculate it
+	StartPosY:        f64,              // [Internal] Cursor position at the time of Begin() or after table frozen rows are all processed
+	StartSeekOffsetY: f64,              // [Internal] Account for frozen rows in a table and initial loss of precision in very large windows.
+	TempData:         rawptr,           // [Internal] Internal data
+	Flags:            ListClipperFlags, // [Internal] Flags, currently not yet well exposed.
 }
 
 // Helper: ImColor() implicitly converts colors to either ImU32 (packed 4x1 byte) or ImVec4 (4x1 float)
@@ -1834,7 +1863,7 @@ DrawList :: struct {
 // as this is one of the oldest structure exposed by the library! Basically, ImDrawList == CmdList)
 DrawData :: struct {
 	Valid:            bool,                   // Only valid after Render() is called and before the next NewFrame() is called.
-	CmdListsCount:    c.int,                  // Number of ImDrawList* to render. (== CmdLists.Size). Exists for legacy reason.
+	CmdListsCount:    c.int,                  // == CmdLists.Size. (OBSOLETE: exists for legacy reasons). Number of ImDrawList* to render.
 	TotalIdxCount:    c.int,                  // For convenience, sum of all ImDrawList's IdxBuffer.Size
 	TotalVtxCount:    c.int,                  // For convenience, sum of all ImDrawList's VtxBuffer.Size
 	CmdLists:         Vector_DrawListPtr,     // Array of ImDrawList* to render. The ImDrawLists are owned by ImGuiContext and only pointed to from here.
@@ -1864,7 +1893,7 @@ TextureRect :: struct {
 // In columns below: who reads/writes each fields? 'r'=read, 'w'=write, 'core'=main library, 'backend'=renderer backend
 TextureData :: struct {
 	//------------------------------------------ core / backend ---------------------------------------
-	UniqueID:             c.int,              // w    -   // Sequential index to facilitate identifying a texture when debugging/printing. Unique per atlas.
+	UniqueID:             c.int,              // w    -   // [DEBUG] Sequential index to facilitate identifying a texture when debugging/printing. Unique per atlas.
 	Status:               TextureStatus,      // rw   rw  // ImTextureStatus_OK/_WantCreate/_WantUpdates/_WantDestroy. Always use SetStatus() to modify!
 	BackendUserData:      rawptr,             // -    rw  // Convenience storage for backend. Some backends may have enough with TexID.
 	TexID:                TextureID,          // r    w   // Backend-specific texture identifier. Always use SetTexID() to modify! The identifier will stored in ImDrawCmd::GetTexID() and passed to backend's RenderDrawData function.
@@ -1974,17 +2003,16 @@ FontAtlasRect :: struct {
 // - This is an old API and it is currently awkward for those and various other reasons! We will address them in the future!
 FontAtlas :: struct {
 	// Input
-	Flags:             FontAtlasFlags,    // Build flags (see ImFontAtlasFlags_)
-	TexDesiredFormat:  TextureFormat,     // Desired texture format (default to ImTextureFormat_RGBA32 but may be changed to ImTextureFormat_Alpha8).
-	TexGlyphPadding:   c.int,             // FIXME: Should be called "TexPackPadding". Padding between glyphs within texture in pixels. Defaults to 1. If your rendering method doesn't rely on bilinear filtering you may set this to 0 (will also need to set AntiAliasedLinesUseTex = false).
-	TexMinWidth:       c.int,             // Minimum desired texture width. Must be a power of two. Default to 512.
-	TexMinHeight:      c.int,             // Minimum desired texture height. Must be a power of two. Default to 128.
-	TexMaxWidth:       c.int,             // Maximum desired texture width. Must be a power of two. Default to 8192.
-	TexMaxHeight:      c.int,             // Maximum desired texture height. Must be a power of two. Default to 8192.
-	UserData:          rawptr,            // Store your own atlas related user-data (if e.g. you have multiple font atlas).
-	TexRef:            TextureRef,        // Latest texture identifier == TexData->GetTexRef().
-	// __anonymous_type1: __anonymous_type1,
-	TexData:           ^TextureData,      // Latest texture.
+	Flags:            FontAtlasFlags, // Build flags (see ImFontAtlasFlags_)
+	TexDesiredFormat: TextureFormat,  // Desired texture format (default to ImTextureFormat_RGBA32 but may be changed to ImTextureFormat_Alpha8).
+	TexGlyphPadding:  c.int,          // FIXME: Should be called "TexPackPadding". Padding between glyphs within texture in pixels. Defaults to 1. If your rendering method doesn't rely on bilinear filtering you may set this to 0 (will also need to set AntiAliasedLinesUseTex = false).
+	TexMinWidth:      c.int,          // Minimum desired texture width. Must be a power of two. Default to 512.
+	TexMinHeight:     c.int,          // Minimum desired texture height. Must be a power of two. Default to 128.
+	TexMaxWidth:      c.int,          // Maximum desired texture width. Must be a power of two. Default to 8192.
+	TexMaxHeight:     c.int,          // Maximum desired texture height. Must be a power of two. Default to 8192.
+	UserData:         rawptr,         // Store your own atlas related user-data (if e.g. you have multiple font atlas).
+	TexRef:           TextureRef,     // Latest texture identifier == TexData->GetTexRef().
+	TexData:          ^TextureData,   // Latest texture.
 	// [Internal]
 	TexList:             Vector_TextureDataPtr,        // Texture list (most often TexList.Size == 1). TexData is always == TexList.back(). DO NOT USE DIRECTLY, USE GetDrawData().Textures[]/GetPlatformIO().Textures[] instead!
 	Locked:              bool,                         // Marked as locked during ImGui::NewFrame()..EndFrame() scope if TexUpdates are not supported. Any attempt to modify the atlas will assert.
@@ -2023,14 +2051,15 @@ FontBaked :: struct {
 	// [Internal] Members: Cold
 	Ascent: f32, // 4+4   // out // Ascent: distance from top to bottom of e.g. 'A' [0..FontSize] (unscaled)
 	// [Internal] Members: Cold
-	Descent:             f32,    // 4+4   // out // Ascent: distance from top to bottom of e.g. 'A' [0..FontSize] (unscaled)
-	MetricsTotalSurface: c.uint, // 3  // out // Total surface in pixels to get an idea of the font rasterization/texture cost (not exact, we approximate the cost of padding between glyphs)
-	WantDestroy:         c.uint, // 0  //     // Queued for destroy
-	LockLoadingFallback: c.uint, // 0  //     //
-	LastUsedFrame:       c.int,  // 4     //     // Record of that time this was bounds
-	BakedId:             ID,     // 4     //
-	ContainerFont:       ^Font,  // 4-8   // in  // Parent font
-	FontLoaderDatas:     rawptr, // 4-8   //     // Font loader opaque storage (per baked font * sources): single contiguous buffer allocated by imgui, passed to loader.
+	Descent:              f32,    // 4+4   // out // Ascent: distance from top to bottom of e.g. 'A' [0..FontSize] (unscaled)
+	MetricsTotalSurface:  c.uint, // 3  // out // Total surface in pixels to get an idea of the font rasterization/texture cost (not exact, we approximate the cost of padding between glyphs)
+	WantDestroy:          c.uint, // 0  //     // Queued for destroy
+	LoadNoFallback:       c.uint, // 0  //     // Disable loading fallback in lower-level calls.
+	LoadNoRenderOnLayout: c.uint, // 0  //     // Enable a two-steps mode where CalcTextSize() calls will load AdvanceX *without* rendering/packing glyphs. Only advantagous if you know that the glyph is unlikely to actually be rendered, otherwise it is slower because we'd do one query on the first CalcTextSize and one query on the first Draw.
+	LastUsedFrame:        c.int,  // 4  //     // Record of that time this was bounds
+	BakedId:              ID,     // 4     //     // Unique ID for this baked storage
+	ContainerFont:        ^Font,  // 4-8   // in  // Parent font
+	FontLoaderDatas:      rawptr, // 4-8   //     // Font loader opaque storage (per baked font * sources): single contiguous buffer allocated by imgui, passed to loader.
 }
 
 // Font runtime data and rendering
@@ -2073,6 +2102,7 @@ Viewport :: struct {
 	WorkSize:         Vec2,          // Work Area: Size of the viewport minus task bars, menu bars, status bars (<= Size)
 	DpiScale:         f32,           // 1.0f = 96 DPI = No extra scale.
 	ParentViewportId: ID,            // (Advanced) 0: no parent. Instruct the platform backend to setup a parent/child relationship between platform windows.
+	ParentViewport:   ^Viewport,     // (Advanced) Direct shortcut to ImGui::FindViewportByID(ParentViewportId). NULL: no parent.
 	DrawData_:        ^DrawData,     // The ImDrawData corresponding to this viewport. Valid after Render() and until the next call to NewFrame().
 	// Platform/Backend Dependent Data
 	// Our design separate the Renderer and Platform backends to facilitate combining default backends with each others.
@@ -2664,7 +2694,7 @@ foreign lib {
 	@(link_name="ImGui_TableGetSortSpecs")     TableGetSortSpecs     :: proc() -> ^TableSortSpecs                                     --- // get latest sort specs for the table (NULL if not sorting).  Lifetime: don't hold on this pointer over multiple frames or past any subsequent call to BeginTable().
 	@(link_name="ImGui_TableGetColumnCount")   TableGetColumnCount   :: proc() -> c.int                                               --- // return number of columns (value passed to BeginTable)
 	@(link_name="ImGui_TableGetColumnIndex")   TableGetColumnIndex   :: proc() -> c.int                                               --- // return current column index.
-	@(link_name="ImGui_TableGetRowIndex")      TableGetRowIndex      :: proc() -> c.int                                               --- // return current row index.
+	@(link_name="ImGui_TableGetRowIndex")      TableGetRowIndex      :: proc() -> c.int                                               --- // return current row index (header rows are accounted for)
 	@(link_name="ImGui_TableGetColumnName")    TableGetColumnName    :: proc(column_n: c.int = -1) -> cstring                         --- // return "" if column didn't have a name declared by TableSetupColumn(). Pass -1 to use current column.
 	@(link_name="ImGui_TableGetColumnFlags")   TableGetColumnFlags   :: proc(column_n: c.int = -1) -> TableColumnFlags                --- // return column flags so you can query their Enabled/Visible/Sorted/Hovered status flags. Pass -1 to use current column.
 	@(link_name="ImGui_TableSetColumnEnabled") TableSetColumnEnabled :: proc(column_n: c.int, v: bool)                                --- // change user accessible enabled/disabled state of a column. Set to false to hide the column. User can use the context menu to change this themselves (right-click in headers, or right-click in columns body with ImGuiTableFlags_ContextMenuInBody)
@@ -2689,18 +2719,24 @@ foreign lib {
 	@(link_name="ImGui_TabItemButton")    TabItemButton    :: proc(label: cstring, flags: TabItemFlags = {}) -> bool                      --- // create a Tab behaving like a button. return true when clicked. cannot be selected in the tab bar.
 	@(link_name="ImGui_SetTabItemClosed") SetTabItemClosed :: proc(tab_or_docked_window_label: cstring)                                   --- // notify TabBar or Docking system of a closed tab/window ahead (useful to reduce visual flicker on reorderable tab bars). For tab-bar: call after BeginTabBar() and before Tab submissions. Otherwise call with a window name.
 	// Docking
-	// [BETA API] Enable with io.ConfigFlags |= ImGuiConfigFlags_DockingEnable.
-	// Note: You can use most Docking facilities without calling any API. You DO NOT need to call DockSpace() to use Docking!
-	// - Drag from window title bar or their tab to dock/undock. Hold SHIFT to disable docking.
-	// - Drag from window menu button (upper-left button) to undock an entire node (all windows).
-	// - When io.ConfigDockingWithShift == true, you instead need to hold SHIFT to enable docking.
-	// About dockspaces:
-	// - Use DockSpaceOverViewport() to create a window covering the screen or a specific viewport + a dockspace inside it.
-	//   This is often used with ImGuiDockNodeFlags_PassthruCentralNode to make it transparent.
-	// - Use DockSpace() to create an explicit dock node _within_ an existing window. See Docking demo for details.
-	// - Important: Dockspaces need to be submitted _before_ any window they can host. Submit it early in your frame!
-	// - Important: Dockspaces need to be kept alive if hidden, otherwise windows docked into it will be undocked.
-	//   e.g. if you have multiple tabs with a dockspace inside each tab: submit the non-visible dockspaces with ImGuiDockNodeFlags_KeepAliveOnly.
+	// - Read https://github.com/ocornut/imgui/wiki/Docking for details.
+	// - Enable with io.ConfigFlags |= ImGuiConfigFlags_DockingEnable.
+	// - You can use most Docking facilities without calling any API. You don't necessarily need to call a DockSpaceXXX function to use Docking!
+	//   - Drag from window title bar or their tab to dock/undock. Hold SHIFT to disable docking.
+	//   - Drag from window menu button (upper-left button) to undock an entire node (all windows).
+	//   - When io.ConfigDockingWithShift == true, you instead need to hold SHIFT to enable docking.
+	// - Dockspaces:
+	//   - If you want to dock windows into the edge of your screen, most application can simply call DockSpaceOverViewport():
+	//     e.g. ImGui::NewFrame(); then ImGui::DockSpaceOverViewport();  // Create a dockspace in main viewport.
+	//      or: ImGui::NewFrame(); then ImGui::DockSpaceOverViewport(0, nullptr, ImGuiDockNodeFlags_PassthruCentralNode);  // Create a dockspace in main viewport, where central node is transparent.
+	//   - A dockspace is an explicit dock node within an existing window.
+	//   - DockSpaceOverViewport() basically creates an invisible window covering a viewport, and submit a DockSpace() into it.
+	//   - IMPORTANT: Dockspaces need to be submitted _before_ any window they can host. Submit them early in your frame!
+	//   - IMPORTANT: Dockspaces need to be kept alive if hidden, otherwise windows docked into it will be undocked.
+	//     If you have e.g. multiple tabs with a dockspace inside each tab: submit the non-visible dockspaces with ImGuiDockNodeFlags_KeepAliveOnly.
+	// - Programmatic docking:
+	//   - There is no public API yet other than the very limited SetNextWindowDockID() function. Sorry for that!
+	//   - Read https://github.com/ocornut/imgui/wiki/Docking for examples of how to use current internal API.
 	@(link_name="ImGui_DockSpace")             DockSpace             :: proc(dockspace_id: ID, size: Vec2 = {0, 0}, flags: DockNodeFlags = {}, window_class: ^WindowClass = nil) -> ID            ---
 	@(link_name="ImGui_DockSpaceOverViewport") DockSpaceOverViewport :: proc(dockspace_id: ID = {}, viewport: ^Viewport = nil, flags: DockNodeFlags = {}, window_class: ^WindowClass = nil) -> ID ---
 	@(link_name="ImGui_SetNextWindowDockID")   SetNextWindowDockID   :: proc(dock_id: ID, cond: Cond = {})                                                                                        --- // set next window dock id
@@ -2802,8 +2838,8 @@ foreign lib {
 	@(link_name="ImGui_SetNextFrameWantCaptureKeyboard") SetNextFrameWantCaptureKeyboard :: proc(want_capture_keyboard: bool)                     --- // Override io.WantCaptureKeyboard flag next frame (said flag is left for your application to handle, typically when true it instructs your app to ignore inputs). e.g. force capture keyboard when your widget is being hovered. This is equivalent to setting "io.WantCaptureKeyboard = want_capture_keyboard"; after the next NewFrame() call.
 	// Inputs Utilities: Shortcut Testing & Routing [BETA]
 	// - ImGuiKeyChord = a ImGuiKey + optional ImGuiMod_Alt/ImGuiMod_Ctrl/ImGuiMod_Shift/ImGuiMod_Super.
-	//       ImGuiKey_C                          // Accepted by functions taking ImGuiKey or ImGuiKeyChord arguments)
-	//       ImGuiMod_Ctrl | ImGuiKey_C          // Accepted by functions taking ImGuiKeyChord arguments)
+	//       ImGuiKey_C                          // Accepted by functions taking ImGuiKey or ImGuiKeyChord arguments
+	//       ImGuiMod_Ctrl | ImGuiKey_C          // Accepted by functions taking ImGuiKeyChord arguments
 	//   only ImGuiMod_XXX values are legal to combine with an ImGuiKey. You CANNOT combine two ImGuiKey values.
 	// - The general idea is that several callers may register interest in a shortcut, and only one owner gets it.
 	//      Parent   -> call Shortcut(Ctrl+S)    // When Parent is focused, Parent gets the shortcut.
@@ -2978,7 +3014,7 @@ foreign lib {
 	@(link_name="ImGuiSelectionExternalStorage_ApplyRequests")      SelectionExternalStorage_ApplyRequests      :: proc(self: ^SelectionExternalStorage, ms_io: ^MultiSelectIO)                --- // Apply selection requests by using AdapterSetItemSelected() calls
 	// Since 1.83: returns ImTextureID associated with this draw call. Warning: DO NOT assume this is always same as 'TextureId' (we will change this function for an upcoming feature)
 	// Since 1.92: removed ImDrawCmd::TextureId field, the getter function must be used!
-	@(link_name="ImDrawCmd_GetTexID")                   DrawCmd_GetTexID                   :: proc(self: ^DrawCmd) -> TextureID                                                                               --- // == (TexRef._TexData ? TexRef._TexData->TexID : TexRef._TexID
+	@(link_name="ImDrawCmd_GetTexID")                   DrawCmd_GetTexID                   :: proc(self: ^DrawCmd) -> TextureID                                                                               --- // == (TexRef._TexData ? TexRef._TexData->TexID : TexRef._TexID)
 	@(link_name="ImDrawListSplitter_Clear")             DrawListSplitter_Clear             :: proc(self: ^DrawListSplitter)                                                                                   --- // Do not clear Channels[] so our allocations are reused next frame
 	@(link_name="ImDrawListSplitter_ClearFreeMemory")   DrawListSplitter_ClearFreeMemory   :: proc(self: ^DrawListSplitter)                                                                                   ---
 	@(link_name="ImDrawListSplitter_Split")             DrawListSplitter_Split             :: proc(self: ^DrawListSplitter, draw_list: ^DrawList, count: c.int)                                               ---
@@ -3056,7 +3092,7 @@ foreign lib {
 	@(link_name="ImDrawList_AddCallback") DrawList_AddCallback :: proc(self: ^DrawList, callback: DrawCallback, userdata: rawptr, userdata_size: c.size_t = {}) ---
 	// Advanced: Miscellaneous
 	@(link_name="ImDrawList_AddDrawCmd")  DrawList_AddDrawCmd  :: proc(self: ^DrawList)              --- // This is useful if you need to forcefully create a new draw call (to allow for dependent rendering / blending). Otherwise primitives are merged into the same draw-call as much as possible
-	@(link_name="ImDrawList_CloneOutput") DrawList_CloneOutput :: proc(self: ^DrawList) -> ^DrawList --- // Create a clone of the CmdBuffer/IdxBuffer/VtxBuffer.
+	@(link_name="ImDrawList_CloneOutput") DrawList_CloneOutput :: proc(self: ^DrawList) -> ^DrawList --- // Create a clone of the CmdBuffer/IdxBuffer/VtxBuffer. For multi-threaded rendering, consider using `imgui_threaded_rendering` from https://github.com/ocornut/imgui_club instead.
 	// Advanced: Channels
 	// - Use to split render into layers. By switching channels to can render out-of-order (e.g. submit FG primitives before BG primitives)
 	// - Use to minimize draw calls (e.g. if going back-and-forth between multiple clipping rectangles, prefer to append into separate channels then merge at the end)
@@ -3103,8 +3139,10 @@ foreign lib {
 	@(link_name="ImTextureData_GetTexRef")                TextureData_GetTexRef                :: proc(self: ^TextureData) -> TextureRef                                                                    ---
 	@(link_name="ImTextureData_GetTexID")                 TextureData_GetTexID                 :: proc(self: ^TextureData) -> TextureID                                                                     ---
 	// Called by Renderer backend
-	@(link_name="ImTextureData_SetTexID")                           TextureData_SetTexID                           :: proc(self: ^TextureData, tex_id: TextureID)                                                                                                                                      --- // Call after creating or destroying the texture. Never modify TexID directly!
-	@(link_name="ImTextureData_SetStatus")                          TextureData_SetStatus                          :: proc(self: ^TextureData, status: TextureStatus)                                                                                                                                  --- // Call after honoring a request. Never modify Status directly!
+	// - Call SetTexID() and SetStatus() after honoring texture requests. Never modify TexID and Status directly!
+	// - A backend may decide to destroy a texture that we did not request to destroy, which is fine (e.g. freeing resources), but we immediately set the texture back in _WantCreate mode.
+	@(link_name="ImTextureData_SetTexID")                           TextureData_SetTexID                           :: proc(self: ^TextureData, tex_id: TextureID)                                                                                                                                      ---
+	@(link_name="ImTextureData_SetStatus")                          TextureData_SetStatus                          :: proc(self: ^TextureData, status: TextureStatus)                                                                                                                                  ---
 	@(link_name="ImFontGlyphRangesBuilder_Clear")                   FontGlyphRangesBuilder_Clear                   :: proc(self: ^FontGlyphRangesBuilder)                                                                                                                                              ---
 	@(link_name="ImFontGlyphRangesBuilder_GetBit")                  FontGlyphRangesBuilder_GetBit                  :: proc(self: ^FontGlyphRangesBuilder, n: c.size_t) -> bool                                                                                                                         --- // Get bit n in the array
 	@(link_name="ImFontGlyphRangesBuilder_SetBit")                  FontGlyphRangesBuilder_SetBit                  :: proc(self: ^FontGlyphRangesBuilder, n: c.size_t)                                                                                                                                 --- // Set bit n in the array
@@ -3159,18 +3197,20 @@ foreign lib {
 	// [Internal] Don't use!
 	// 'max_width' stops rendering after a certain width (could be turned into a 2d size). FLT_MAX to disable.
 	// 'wrap_width' enable automatic word-wrapping across multiple lines to fit into given width. 0.0f to disable.
-	@(link_name="ImFont_GetFontBaked")         Font_GetFontBaked         :: proc(self: ^Font, font_size: f32, density: f32 = -1.0) -> ^FontBaked                                                                                                                 --- // Get or create baked data for given size
-	@(link_name="ImFont_CalcTextSizeA")        Font_CalcTextSizeA        :: proc(self: ^Font, size: f32, max_width: f32, wrap_width: f32, text_begin: cstring, text_end: cstring = nil, remaining: ^cstring = nil) -> Vec2                                       --- // utf8
-	@(link_name="ImFont_CalcWordWrapPosition") Font_CalcWordWrapPosition :: proc(self: ^Font, size: f32, text: cstring, text_end: cstring, wrap_width: f32) -> cstring                                                                                           ---
-	@(link_name="ImFont_RenderChar")           Font_RenderChar           :: proc(self: ^Font, draw_list: ^DrawList, size: f32, pos: Vec2, col: u32, _c: Wchar, cpu_fine_clip: ^Vec4 = nil)                                                                       ---
-	@(link_name="ImFont_RenderText")           Font_RenderText           :: proc(self: ^Font, draw_list: ^DrawList, size: f32, pos: Vec2, col: u32, clip_rect: Vec4, text_begin: cstring, text_end: cstring, wrap_width: f32 = 0.0, cpu_fine_clip: bool = false) ---
+	@(link_name="ImFont_GetFontBaked")         Font_GetFontBaked         :: proc(self: ^Font, font_size: f32, density: f32 = -1.0) -> ^FontBaked                                                                                                               --- // Get or create baked data for given size
+	@(link_name="ImFont_CalcTextSizeA")        Font_CalcTextSizeA        :: proc(self: ^Font, size: f32, max_width: f32, wrap_width: f32, text_begin: cstring, text_end: cstring = nil, out_remaining: ^cstring = nil) -> Vec2                                 ---
+	@(link_name="ImFont_CalcWordWrapPosition") Font_CalcWordWrapPosition :: proc(self: ^Font, size: f32, text: cstring, text_end: cstring, wrap_width: f32) -> cstring                                                                                         ---
+	@(link_name="ImFont_RenderChar")           Font_RenderChar           :: proc(self: ^Font, draw_list: ^DrawList, size: f32, pos: Vec2, col: u32, _c: Wchar, cpu_fine_clip: ^Vec4 = nil)                                                                     ---
+	@(link_name="ImFont_RenderText")           Font_RenderText           :: proc(self: ^Font, draw_list: ^DrawList, size: f32, pos: Vec2, col: u32, clip_rect: Vec4, text_begin: cstring, text_end: cstring, wrap_width: f32 = 0.0, flags: DrawTextFlags = {}) ---
 	// [Internal] Don't use!
 	@(link_name="ImFont_ClearOutputData")    Font_ClearOutputData    :: proc(self: ^Font)                                             ---
 	@(link_name="ImFont_AddRemapChar")       Font_AddRemapChar       :: proc(self: ^Font, from_codepoint: Wchar, to_codepoint: Wchar) --- // Makes 'from_codepoint' character points to 'to_codepoint' glyph.
 	@(link_name="ImFont_IsGlyphRangeUnused") Font_IsGlyphRangeUnused :: proc(self: ^Font, c_begin: c.uint, c_last: c.uint) -> bool    ---
 	// Helpers
-	@(link_name="ImGuiViewport_GetCenter")     Viewport_GetCenter     :: proc(self: ^Viewport) -> Vec2 ---
-	@(link_name="ImGuiViewport_GetWorkCenter") Viewport_GetWorkCenter :: proc(self: ^Viewport) -> Vec2 ---
+	@(link_name="ImGuiViewport_GetCenter")               Viewport_GetCenter               :: proc(self: ^Viewport) -> Vec2 ---
+	@(link_name="ImGuiViewport_GetWorkCenter")           Viewport_GetWorkCenter           :: proc(self: ^Viewport) -> Vec2 ---
+	@(link_name="ImGuiPlatformIO_ClearPlatformHandlers") PlatformIO_ClearPlatformHandlers :: proc(self: ^PlatformIO)       --- // Clear all Platform_XXX fields. Typically called on Platform Backend shutdown.
+	@(link_name="ImGuiPlatformIO_ClearRendererHandlers") PlatformIO_ClearRendererHandlers :: proc(self: ^PlatformIO)       --- // Clear all Renderer_XXX fields. Typically called on Renderer Backend shutdown.
 }
 
 ////////////////////////////////////////////////////////////

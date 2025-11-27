@@ -30,6 +30,15 @@ DRAWLIST_ARCFAST_TABLE_SIZE :: 48 // Number of samples in lookup table.
 // ENUMS
 ////////////////////////////////////////////////////////////
 
+// Helpers: High-level text functions (DO NOT USE!!! THIS IS A MINIMAL SUBSET OF LARGER UPCOMING CHANGES)
+DrawTextFlags :: bit_set[DrawTextFlag; c.int]
+DrawTextFlag :: enum c.int {
+	CpuFineClip    = 0, // Must be == 1/true for legacy with 'bool cpu_fine_clip' arg to RenderText()
+	WrapKeepBlanks = 1,
+	StopOnNewLine  = 2,
+}
+
+
 // Status flags for an already submitted item
 // - output: stored in g.LastItemData.StatusFlags
 ItemStatusFlags :: bit_set[ItemStatusFlag; c.int]
@@ -71,7 +80,6 @@ SliderFlagsPrivate :: enum c.int {
 SelectableFlagsPrivate :: enum c.int {
 	// NB: need to be in sync with last value of ImGuiSelectableFlags_
 	ImGuiSelectableFlags_NoHoldingActiveID = 1048576,
-	ImGuiSelectableFlags_SelectOnNav = 2097152,           // (WIP) Auto-select when moved into. This is not exposed in public API as to handle multi-select and modifiers we will need user to explicitly control focus scope. May be replaced with a BeginSelection() API.
 	ImGuiSelectableFlags_SelectOnClick = 4194304,         // Override button behavior to react on Click (default is Click+Release)
 	ImGuiSelectableFlags_SelectOnRelease = 8388608,       // Override button behavior to react on Release (default is Click+Release)
 	ImGuiSelectableFlags_SpanAvailWidth = 16777216,       // Span all avail width even if we declared less for layout purpose. FIXME: We may be able to remove this (added in 6251d379, 2bcafc86 for menus)
@@ -208,8 +216,9 @@ ActivateFlag :: enum c.int {
 	PreferInput        = 0, // Favor activation that requires keyboard text input (e.g. for Slider/Drag). Default for Enter key.
 	PreferTweak        = 1, // Favor activation for tweaking with arrows or gamepad (e.g. for Slider/Drag). Default for Space key and if keyboard is not used.
 	TryToPreserveState = 2, // Request widget to preserve state if it can (e.g. InputText will try to preserve cursor/selection)
-	FromTabbing        = 3, // Activation requested by a tabbing request
+	FromTabbing        = 3, // Activation requested by a tabbing request (ImGuiNavMoveFlags_IsTabbing)
 	FromShortcut       = 4, // Activation requested by an item shortcut via SetNextItemShortcut() function.
+	FromFocusApi       = 5, // Activation requested by an api request (ImGuiNavMoveFlags_FocusApi)
 }
 
 
@@ -782,8 +791,8 @@ Pool_ImGuiTable :: struct {
 // Helper: ImGuiTextIndex
 // Maintain a line index for a text buffer. This is a strong candidate to be moved into the public API.
 TextIndex :: struct {
-	LineOffsets: Vector_int,
-	EndOffset:   c.int,      // Because we don't own text buffer we need to maintain EndOffset (may bake in LineOffsets?)
+	Offsets:   Vector_int,
+	EndOffset: c.int,      // Because we don't own text buffer we need to maintain EndOffset (may bake in LineOffsets?)
 }
 
 // Storage data for BeginComboPreview()/EndComboPreview()
@@ -848,11 +857,15 @@ InputTextState :: struct {
 	CallbackTextBackup:   Vector_char,    // temporary storage for callback to support automatic reconcile of undo-stack
 	BufCapacity:          c.int,          // end-user buffer capacity (include zero terminator)
 	Scroll:               Vec2,           // horizontal offset (managed manually) + vertical scrolling (pulled from child window's own Scroll.y)
+	LineCount:            c.int,          // last line count (solely for debugging)
+	WrapWidth:            f32,            // word-wrapping width
 	CursorAnim:           f32,            // timer for cursor blink, reset on every user action so the cursor reappears immediately
 	CursorFollow:         bool,           // set when we want scrolling to follow the current cursor position (not always!)
+	CursorCenterY:        bool,           // set when we want scrolling to be centered over the cursor position (while resizing a word-wrapping field)
 	SelectedAllMouseLock: bool,           // after a double-click to select all, we ignore further mouse drags to update selection
 	Edited:               bool,           // edited this frame
 	WantReloadUserBuf:    bool,           // force a reload of user buf so it may be modified externally. may be automatic in future version.
+	LastMoveDirectionLR:  i8,             // ImGuiDir_Left or ImGuiDir_Right. track last movement direction so when cursor cross over a word-wrapping boundaries we can display it on either line depending on last move.s
 	ReloadSelectionStart: c.int,
 	ReloadSelectionEnd:   c.int,
 }
@@ -1046,8 +1059,8 @@ __anonymous_type3 :: struct {
 KeyRoutingData :: struct {
 	NextEntryIndex:   KeyRoutingIndex,
 	Mods:             u16,             // Technically we'd only need 4-bits but for simplify we store ImGuiMod_ values which need 16-bits.
-	RoutingCurrScore: u8,              // [DEBUG] For debug display
-	RoutingNextScore: u8,              // Lower is better (0: perfect score)
+	RoutingCurrScore: u16,             // [DEBUG] For debug display
+	RoutingNextScore: u16,             // Lower is better (0: perfect score)
 	RoutingCurr:      ID,
 	RoutingNext:      ID,
 }
@@ -1276,6 +1289,7 @@ ViewportP :: struct {
 	WorkSize:         Vec2,          // Work Area: Size of the viewport minus task bars, menu bars, status bars (<= Size)
 	DpiScale:         f32,           // 1.0f = 96 DPI = No extra scale.
 	ParentViewportId: ID,            // (Advanced) 0: no parent. Instruct the platform backend to setup a parent/child relationship between platform windows.
+	ParentViewport:   ^Viewport,     // (Advanced) Direct shortcut to ImGui::FindViewportByID(ParentViewportId). NULL: no parent.
 	DrawData_:        ^DrawData,     // The ImDrawData corresponding to this viewport. Valid after Render() and until the next call to NewFrame().
 	// Platform/Backend Dependent Data
 	// Our design separate the Renderer and Platform backends to facilitate combining default backends with each others.
@@ -1386,21 +1400,24 @@ MetricsConfig :: struct {
 
 StackLevelInfo :: struct {
 	ID_:             ID,
-	QueryFrameCount: i8,         // >= 1: Query in progress
-	QuerySuccess:    bool,       // Obtained result from DebugHookIdInfo()
-	DataType:        DataType,
-	Desc:            [57]c.char, // Arbitrarily sized buffer to hold a result (FIXME: could replace Results[] with a chunk stream?) FIXME: Now that we added CTRL+C this should be fixed.
+	QueryFrameCount: i8,    // >= 1: Query in progress
+	QuerySuccess:    bool,  // Obtained result from DebugHookIdInfo()
+	DataType:        i8,    // ImGuiDataType
+	DescOffset:      c.int, // -1 or offset into parent's ResultPathsBuf
 }
 
 // State for ID Stack tool queries
 IDStackTool :: struct {
-	LastActiveFrame:         c.int,
-	StackLevel:              c.int,                 // -1: query stack and resize Results, >= 0: individual stack level
-	QueryId:                 ID,                    // ID to query details for
-	Results:                 Vector_StackLevelInfo,
-	CopyToClipboardOnCtrlC:  bool,
-	CopyToClipboardLastTime: f32,
-	ResultPathBuf:           TextBuffer,
+	LastActiveFrame:           c.int,
+	StackLevel:                c.int,                 // -1: query stack and resize Results, >= 0: individual stack level
+	QueryMainId:               ID,                    // ID to query details for
+	Results:                   Vector_StackLevelInfo,
+	QueryHookActive:           bool,                  // Used to disambiguate the case where DebugHookIdInfoId == 0 which is valid.
+	OptHexEncodeNonAsciiChars: bool,
+	OptCopyToClipboardOnCtrlC: bool,
+	CopyToClipboardLastTime:   f32,
+	ResultPathsBuf:            TextBuffer,
+	ResultTempBuf:             TextBuffer,
 }
 
 ContextHook :: struct {
@@ -1467,7 +1484,7 @@ Context :: struct {
 	WheelingAxisAvg:                Vec2,
 	// Item/widgets state and tracking information
 	DebugDrawIdConflictsId:          ID,                  // Set when we detect multiple items with the same identifier
-	DebugHookIdInfo:                 ID,                  // Will call core hooks: DebugHookIdInfo() from GetID functions, used by ID Stack Tool [next HoveredId/ActiveId to not pull in an extra cache-line]
+	DebugHookIdInfoId:               ID,                  // Will call core hooks: DebugHookIdInfo() from GetID functions, used by ID Stack Tool [next HoveredId/ActiveId to not pull in an extra cache-line]
 	HoveredId:                       ID,                  // Hovered widget, filled during the frame
 	HoveredIdPreviousFrame:          ID,
 	HoveredIdPreviousFrameItemCount: c.int,               // Count numbers of items using the same ID as last frame's hovered id
@@ -1486,6 +1503,7 @@ Context :: struct {
 	ActiveIdHasBeenEditedBefore:     bool,                // Was the value associated to the widget Edited over the course of the Active state.
 	ActiveIdHasBeenEditedThisFrame:  bool,
 	ActiveIdFromShortcut:            bool,
+	ActiveIdDisabledId:              ID,                  // When clicking a disabled item we set ActiveId=window->MoveId to avoid interference with widget code. Actual item ID is stored here.
 	ActiveIdMouseButton:             c.int,
 	ActiveIdClickOffset:             Vec2,                // Clicked offset from upper-left corner, if applicable (currently only set by ButtonBehavior)
 	ActiveIdWindow:                  ^Window,
@@ -1558,7 +1576,7 @@ Context :: struct {
 	NavHighlightActivatedTimer:    f32,
 	NavNextActivateId:             ID,                    // Set by ActivateItemByID(), queued until next frame.
 	NavNextActivateFlags:          ActivateFlags,
-	NavInputSource:                InputSource,           // Keyboard or Gamepad mode? THIS CAN ONLY BE ImGuiInputSource_Keyboard or ImGuiInputSource_Mouse
+	NavInputSource:                InputSource,           // Keyboard or Gamepad mode? THIS CAN ONLY BE ImGuiInputSource_Keyboard or ImGuiInputSource_Gamepad
 	NavLastValidSelectionUserData: SelectionUserData,     // Last valid data passed to SetNextItemSelectionUser(), or -1. For current window. Not reset when focusing an item that doesn't have selection data.
 	NavCursorHideFrames:           i8,
 	// Navigation: Init & Move Requests
@@ -1601,8 +1619,8 @@ Context :: struct {
 	NavWindowingTimer:             f32,
 	NavWindowingHighlightAlpha:    f32,
 	NavWindowingInputSource:       InputSource,
-	NavWindowingToggleLayer:       bool,
-	NavWindowingToggleKey:         Key,
+	NavWindowingToggleLayer:       bool,        // Set while Alt or GamepadMenu is held, may be cleared by other operations, and processed when releasing the key.
+	NavWindowingToggleKey:         Key,         // Keyboard/gamepad key used when toggling to menu layer.
 	NavWindowingAccumDeltaPos:     Vec2,
 	NavWindowingAccumDeltaSize:    Vec2,
 	// Render
@@ -1618,6 +1636,7 @@ Context :: struct {
 	DragDropTargetRect:              Rect,                 // Store rectangle of current target candidate (we favor small targets when overlapping)
 	DragDropTargetClipRect:          Rect,                 // Store ClipRect at the time of item's drawing
 	DragDropTargetId:                ID,
+	DragDropTargetFullViewport:      ID,
 	DragDropAcceptFlags:             DragDropFlags,
 	DragDropAcceptIdCurrRectSurface: f32,                  // Target item surface (we resolve overlapping targets by prioritizing the smaller surface)
 	DragDropAcceptIdCurr:            ID,                   // Target item id (set at the time of accepting the payload)
@@ -1661,6 +1680,7 @@ Context :: struct {
 	MouseLastValidPos:    Vec2,
 	// Widget state
 	InputTextState:                   InputTextState,
+	InputTextLineIndex:               TextIndex,                 // Temporary storage
 	InputTextDeactivatedState:        InputTextDeactivatedState,
 	InputTextPasswordFontBackupBaked: FontBaked,
 	InputTextPasswordFontBackupFlags: FontFlags,
@@ -1718,7 +1738,7 @@ Context :: struct {
 	LogWindow:               ^Window,
 	LogFile:                 FileHandle, // If != NULL log to stdout/ file
 	LogBuffer:               TextBuffer, // Accumulation buffer when log to clipboard. This is pointer so our GImGui static constructor doesn't call heap allocators.
-	LogNextPrefix:           cstring,
+	LogNextPrefix:           cstring,    // See comment in LogSetNextTextDecoration(): doesn't copy underlying data, use carefully!
 	LogNextSuffix:           cstring,
 	LogLinePosY:             f32,
 	LogLineFirstItem:        bool,
@@ -1962,7 +1982,7 @@ TabItem :: struct {
 	LastFrameSelected: c.int,        // This allows us to infer an ordered list of the last activated tabs with little maintenance
 	Offset:            f32,          // Position relative to beginning of tab
 	Width:             f32,          // Width currently displayed
-	ContentWidth:      f32,          // Width of label, stored during BeginTabItem() call
+	ContentWidth:      f32,          // Width of label + padding, stored during BeginTabItem() call (misnamed as "Content" would normally imply width of label only)
 	RequestedWidth:    f32,          // Width optionally requested by caller, -1.0f is unused
 	NameOffset:        i32,          // When Window==NULL, offset to name within parent ImGuiTabBar::TabsNames
 	BeginOrder:        i16,          // BeginTabItem() order, used to re-order tabs after toggling ImGuiTabBarFlags_Reorderable
@@ -1982,6 +2002,7 @@ TabBar :: struct {
 	CurrFrameVisible:                c.int,
 	PrevFrameVisible:                c.int,
 	BarRect:                         Rect,
+	BarRectPrevWidth:                f32,            // Backup of previous width. When width change we enforce keep horizontal scroll on focused tab.
 	CurrTabsContentsHeight:          f32,
 	PrevTabsContentsHeight:          f32,            // Record the height of contents submitted below the tab bar
 	WidthAllTabs:                    f32,            // Actual width of all tabs (locked during layout)
@@ -2000,6 +2021,7 @@ TabBar :: struct {
 	WantLayout:                      bool,
 	VisibleTabWasSubmitted:          bool,
 	TabsAddedNew:                    bool,           // Set to true when a new tab item or button has been added to the tab bar during last frame
+	ScrollButtonEnabled:             bool,
 	TabsActiveCount:                 i16,            // Number of tabs submitted this frame.
 	LastTabItemIdx:                  i16,            // Index of last BeginTabItem() tab for use by EndTabItem()
 	ItemSpacingY:                    f32,
@@ -2271,7 +2293,7 @@ FontLoader :: struct {
 // Having this also makes it easier to e.g. sort rectangles during repack.
 FontAtlasRectEntry :: struct {
 	TargetIndex: c.int,  // When Used: ImFontAtlasRectId -> into Rects[]. When unused: index to next unused RectsIndex[] slot to consume free-list.
-	Generation:  c.int,  // Increased each time the entry is reused for a new rectangle.
+	Generation:  c.uint, // Increased each time the entry is reused for a new rectangle.
 	IsUsed:      c.uint,
 }
 
@@ -2343,8 +2365,9 @@ FontAtlasBuilder :: struct {
 @(default_calling_convention="c")
 foreign lib {
 	// Helpers: Hashing
-	@(link_name="cImHashData") cImHashData :: proc(data: rawptr, data_size: c.size_t, seed: ID = {}) -> ID       ---
-	@(link_name="cImHashStr")  cImHashStr  :: proc(data: cstring, data_size: c.size_t = {}, seed: ID = {}) -> ID ---
+	@(link_name="cImHashData")                     cImHashData                     :: proc(data: rawptr, data_size: c.size_t, seed: ID = {}) -> ID       ---
+	@(link_name="cImHashStr")                      cImHashStr                      :: proc(data: cstring, data_size: c.size_t = {}, seed: ID = {}) -> ID ---
+	@(link_name="cImHashSkipUncontributingPrefix") cImHashSkipUncontributingPrefix :: proc(label: cstring) -> cstring                                    ---
 	// Helpers: Color Blending
 	@(link_name="cImAlphaBlendColors") cImAlphaBlendColors :: proc(col_a: u32, col_b: u32) -> u32 ---
 	// Helpers: Bit manipulation
@@ -2379,32 +2402,35 @@ foreign lib {
 	@(link_name="cImParseFormatSanitizeForScanning") cImParseFormatSanitizeForScanning :: proc(fmt_in: cstring, fmt_out: cstring, fmt_out_size: c.size_t) -> cstring           ---
 	@(link_name="cImParseFormatPrecision")           cImParseFormatPrecision           :: proc(format: cstring, default_value: c.int) -> c.int                                 ---
 	// Helpers: UTF-8 <> wchar conversions
-	@(link_name="cImTextCharToUtf8")                cImTextCharToUtf8                :: proc(out_buf: ^[5]c.char, _c: c.uint) -> cstring                                                                          --- // return out_buf
-	@(link_name="cImTextStrToUtf8")                 cImTextStrToUtf8                 :: proc(out_buf: cstring, out_buf_size: c.int, in_text: ^Wchar, in_text_end: ^Wchar) -> c.int                                --- // return output UTF-8 bytes count
-	@(link_name="cImTextCharFromUtf8")              cImTextCharFromUtf8              :: proc(out_char: ^c.uint, in_text: cstring, in_text_end: cstring) -> c.int                                                  --- // read one character. return input UTF-8 bytes count
-	@(link_name="cImTextStrFromUtf8")               cImTextStrFromUtf8               :: proc(out_buf: ^Wchar, out_buf_size: c.int, in_text: cstring, in_text_end: cstring, in_remaining: ^cstring = nil) -> c.int --- // return input UTF-8 bytes count
-	@(link_name="cImTextCountCharsFromUtf8")        cImTextCountCharsFromUtf8        :: proc(in_text: cstring, in_text_end: cstring) -> c.int                                                                     --- // return number of UTF-8 code-points (NOT bytes count)
-	@(link_name="cImTextCountUtf8BytesFromChar")    cImTextCountUtf8BytesFromChar    :: proc(in_text: cstring, in_text_end: cstring) -> c.int                                                                     --- // return number of bytes to express one char in UTF-8
-	@(link_name="cImTextCountUtf8BytesFromStr")     cImTextCountUtf8BytesFromStr     :: proc(in_text: ^Wchar, in_text_end: ^Wchar) -> c.int                                                                       --- // return number of bytes to express string in UTF-8
-	@(link_name="cImTextFindPreviousUtf8Codepoint") cImTextFindPreviousUtf8Codepoint :: proc(in_text_start: cstring, in_text_curr: cstring) -> cstring                                                            --- // return previous UTF-8 code-point.
-	@(link_name="cImTextCountLines")                cImTextCountLines                :: proc(in_text: cstring, in_text_end: cstring) -> c.int                                                                     --- // return number of lines taken by text. trailing carriage return doesn't count as an extra line.
-	@(link_name="cImFileOpen")                      cImFileOpen                      :: proc(filename: cstring, mode: cstring) -> FileHandle                                                                      ---
-	@(link_name="cImFileClose")                     cImFileClose                     :: proc(file: FileHandle) -> bool                                                                                            ---
-	@(link_name="cImFileGetSize")                   cImFileGetSize                   :: proc(file: FileHandle) -> u64                                                                                             ---
-	@(link_name="cImFileRead")                      cImFileRead                      :: proc(data: rawptr, size: u64, count: u64, file: FileHandle) -> u64                                                        ---
-	@(link_name="cImFileWrite")                     cImFileWrite                     :: proc(data: rawptr, size: u64, count: u64, file: FileHandle) -> u64                                                        ---
-	@(link_name="cImFileLoadToMemory")              cImFileLoadToMemory              :: proc(filename: cstring, mode: cstring, out_file_size: ^c.size_t = nil, padding_bytes: c.int = {}) -> rawptr               ---
-	@(link_name="cImPow")                           cImPow                           :: proc(x: f32, y: f32) -> f32                                                                                               --- // DragBehaviorT/SliderBehaviorT uses ImPow with either float/double and need the precision
-	@(link_name="cImPowDouble")                     cImPowDouble                     :: proc(x: f64, y: f64) -> f64                                                                                               ---
-	@(link_name="cImLog")                           cImLog                           :: proc(x: f32) -> f32                                                                                                       --- // DragBehaviorT/SliderBehaviorT uses ImLog with either float/double and need the precision
-	@(link_name="cImLogDouble")                     cImLogDouble                     :: proc(x: f64) -> f64                                                                                                       ---
-	@(link_name="cImAbs")                           cImAbs                           :: proc(x: c.int) -> c.int                                                                                                   ---
-	@(link_name="cImAbsFloat")                      cImAbsFloat                      :: proc(x: f32) -> f32                                                                                                       ---
-	@(link_name="cImAbsDouble")                     cImAbsDouble                     :: proc(x: f64) -> f64                                                                                                       ---
-	@(link_name="cImSign")                          cImSign                          :: proc(x: f32) -> f32                                                                                                       --- // Sign operator - returns -1, 0 or 1 based on sign of argument
-	@(link_name="cImSignDouble")                    cImSignDouble                    :: proc(x: f64) -> f64                                                                                                       ---
-	@(link_name="cImRsqrt")                         cImRsqrt                         :: proc(x: f32) -> f32                                                                                                       ---
-	@(link_name="cImRsqrtDouble")                   cImRsqrtDouble                   :: proc(x: f64) -> f64                                                                                                       ---
+	@(link_name="cImTextCharToUtf8")                cImTextCharToUtf8                :: proc(out_buf: ^[5]c.char, _c: c.uint) -> c.int                                                                                                                                                             --- // return output UTF-8 bytes count
+	@(link_name="cImTextStrToUtf8")                 cImTextStrToUtf8                 :: proc(out_buf: cstring, out_buf_size: c.int, in_text: ^Wchar, in_text_end: ^Wchar) -> c.int                                                                                                                 --- // return output UTF-8 bytes count
+	@(link_name="cImTextCharFromUtf8")              cImTextCharFromUtf8              :: proc(out_char: ^c.uint, in_text: cstring, in_text_end: cstring) -> c.int                                                                                                                                   --- // read one character. return input UTF-8 bytes count
+	@(link_name="cImTextStrFromUtf8")               cImTextStrFromUtf8               :: proc(out_buf: ^Wchar, out_buf_size: c.int, in_text: cstring, in_text_end: cstring, in_remaining: ^cstring = nil) -> c.int                                                                                  --- // return input UTF-8 bytes count
+	@(link_name="cImTextCountCharsFromUtf8")        cImTextCountCharsFromUtf8        :: proc(in_text: cstring, in_text_end: cstring) -> c.int                                                                                                                                                      --- // return number of UTF-8 code-points (NOT bytes count)
+	@(link_name="cImTextCountUtf8BytesFromChar")    cImTextCountUtf8BytesFromChar    :: proc(in_text: cstring, in_text_end: cstring) -> c.int                                                                                                                                                      --- // return number of bytes to express one char in UTF-8
+	@(link_name="cImTextCountUtf8BytesFromStr")     cImTextCountUtf8BytesFromStr     :: proc(in_text: ^Wchar, in_text_end: ^Wchar) -> c.int                                                                                                                                                        --- // return number of bytes to express string in UTF-8
+	@(link_name="cImTextFindPreviousUtf8Codepoint") cImTextFindPreviousUtf8Codepoint :: proc(in_text_start: cstring, in_text_curr: cstring) -> cstring                                                                                                                                             --- // return previous UTF-8 code-point.
+	@(link_name="cImTextCountLines")                cImTextCountLines                :: proc(in_text: cstring, in_text_end: cstring) -> c.int                                                                                                                                                      --- // return number of lines taken by text. trailing carriage return doesn't count as an extra line.
+	@(link_name="cImFontCalcTextSizeEx")            cImFontCalcTextSizeEx            :: proc(font: ^Font, size: f32, max_width: f32, wrap_width: f32, text_begin: cstring, text_end_display: cstring, text_end: cstring, out_remaining: ^cstring, out_offset: ^Vec2, flags: DrawTextFlags) -> Vec2 ---
+	@(link_name="cImFontCalcWordWrapPositionEx")    cImFontCalcWordWrapPositionEx    :: proc(font: ^Font, size: f32, text: cstring, text_end: cstring, wrap_width: f32, flags: DrawTextFlags = {}) -> cstring                                                                                      ---
+	@(link_name="cImTextCalcWordWrapNextLineStart") cImTextCalcWordWrapNextLineStart :: proc(text: cstring, text_end: cstring, flags: DrawTextFlags = {}) -> cstring                                                                                                                               --- // trim trailing space and find beginning of next line
+	@(link_name="cImFileOpen")                      cImFileOpen                      :: proc(filename: cstring, mode: cstring) -> FileHandle                                                                                                                                                       ---
+	@(link_name="cImFileClose")                     cImFileClose                     :: proc(file: FileHandle) -> bool                                                                                                                                                                             ---
+	@(link_name="cImFileGetSize")                   cImFileGetSize                   :: proc(file: FileHandle) -> u64                                                                                                                                                                              ---
+	@(link_name="cImFileRead")                      cImFileRead                      :: proc(data: rawptr, size: u64, count: u64, file: FileHandle) -> u64                                                                                                                                         ---
+	@(link_name="cImFileWrite")                     cImFileWrite                     :: proc(data: rawptr, size: u64, count: u64, file: FileHandle) -> u64                                                                                                                                         ---
+	@(link_name="cImFileLoadToMemory")              cImFileLoadToMemory              :: proc(filename: cstring, mode: cstring, out_file_size: ^c.size_t = nil, padding_bytes: c.int = {}) -> rawptr                                                                                                ---
+	@(link_name="cImPow")                           cImPow                           :: proc(x: f32, y: f32) -> f32                                                                                                                                                                                --- // DragBehaviorT/SliderBehaviorT uses ImPow with either float/double and need the precision
+	@(link_name="cImPowDouble")                     cImPowDouble                     :: proc(x: f64, y: f64) -> f64                                                                                                                                                                                ---
+	@(link_name="cImLog")                           cImLog                           :: proc(x: f32) -> f32                                                                                                                                                                                        --- // DragBehaviorT/SliderBehaviorT uses ImLog with either float/double and need the precision
+	@(link_name="cImLogDouble")                     cImLogDouble                     :: proc(x: f64) -> f64                                                                                                                                                                                        ---
+	@(link_name="cImAbs")                           cImAbs                           :: proc(x: c.int) -> c.int                                                                                                                                                                                    ---
+	@(link_name="cImAbsFloat")                      cImAbsFloat                      :: proc(x: f32) -> f32                                                                                                                                                                                        ---
+	@(link_name="cImAbsDouble")                     cImAbsDouble                     :: proc(x: f64) -> f64                                                                                                                                                                                        ---
+	@(link_name="cImSign")                          cImSign                          :: proc(x: f32) -> f32                                                                                                                                                                                        --- // Sign operator - returns -1, 0 or 1 based on sign of argument
+	@(link_name="cImSignDouble")                    cImSignDouble                    :: proc(x: f64) -> f64                                                                                                                                                                                        ---
+	@(link_name="cImRsqrt")                         cImRsqrt                         :: proc(x: f32) -> f32                                                                                                                                                                                        ---
+	@(link_name="cImRsqrtDouble")                   cImRsqrtDouble                   :: proc(x: f64) -> f64                                                                                                                                                                                        ---
 	// - Misc maths helpers
 	@(link_name="cImMin")                                    cImMin                                    :: proc(lhs: Vec2, rhs: Vec2) -> Vec2                      ---
 	@(link_name="cImMax")                                    cImMax                                    :: proc(lhs: Vec2, rhs: Vec2) -> Vec2                      ---
@@ -2497,6 +2523,7 @@ foreign lib {
 	@(link_name="ImGuiInputTextState_ClearFreeMemory")                InputTextState_ClearFreeMemory                   :: proc(self: ^InputTextState)                                                              ---
 	@(link_name="ImGuiInputTextState_OnKeyPressed")                   InputTextState_OnKeyPressed                      :: proc(self: ^InputTextState, key: c.int)                                                  --- // Cannot be inline because we call in code in stb_textedit.h implementation
 	@(link_name="ImGuiInputTextState_OnCharPressed")                  InputTextState_OnCharPressed                     :: proc(self: ^InputTextState, _c: c.uint)                                                  ---
+	@(link_name="ImGuiInputTextState_GetPreferredOffsetX")            InputTextState_GetPreferredOffsetX               :: proc(self: ^InputTextState) -> f32                                                       ---
 	// Cursor & Selection
 	@(link_name="ImGuiInputTextState_CursorAnimReset")   InputTextState_CursorAnimReset   :: proc(self: ^InputTextState)          ---
 	@(link_name="ImGuiInputTextState_CursorClamp")       InputTextState_CursorClamp       :: proc(self: ^InputTextState)          ---
@@ -2596,7 +2623,7 @@ foreign lib {
 	// Windows: Idle, Refresh Policies [EXPERIMENTAL]
 	@(link_name="ImGui_SetNextWindowRefreshPolicy") SetNextWindowRefreshPolicy :: proc(flags: WindowRefreshFlags) ---
 	// Fonts, drawing
-	@(link_name="ImGui_RegisterUserTexture")                 RegisterUserTexture                 :: proc(tex: ^TextureData)                                                         --- // Register external texture
+	@(link_name="ImGui_RegisterUserTexture")                 RegisterUserTexture                 :: proc(tex: ^TextureData)                                                         --- // Register external texture. EXPERIMENTAL: DO NOT USE YET.
 	@(link_name="ImGui_UnregisterUserTexture")               UnregisterUserTexture               :: proc(tex: ^TextureData)                                                         ---
 	@(link_name="ImGui_RegisterFontAtlas")                   RegisterFontAtlas                   :: proc(atlas: ^FontAtlas)                                                         ---
 	@(link_name="ImGui_UnregisterFontAtlas")                 UnregisterFontAtlas                 :: proc(atlas: ^FontAtlas)                                                         ---
@@ -2619,6 +2646,7 @@ foreign lib {
 	@(link_name="ImGui_FindHoveredWindowEx")                FindHoveredWindowEx                :: proc(pos: Vec2, find_first_and_in_any_viewport: bool, out_hovered_window: ^^Window, out_hovered_window_under_moving_window: ^^Window) ---
 	@(link_name="ImGui_StartMouseMovingWindow")             StartMouseMovingWindow             :: proc(window: ^Window)                                                                                                                 ---
 	@(link_name="ImGui_StartMouseMovingWindowOrNode")       StartMouseMovingWindowOrNode       :: proc(window: ^Window, node: ^DockNode, undock: bool)                                                                                  ---
+	@(link_name="ImGui_StopMouseMovingWindow")              StopMouseMovingWindow              :: proc()                                                                                                                                ---
 	@(link_name="ImGui_UpdateMouseMovingWindowNewFrame")    UpdateMouseMovingWindowNewFrame    :: proc()                                                                                                                                ---
 	@(link_name="ImGui_UpdateMouseMovingWindowEndFrame")    UpdateMouseMovingWindowEndFrame    :: proc()                                                                                                                                ---
 	// Generic context hooks
@@ -2675,17 +2703,18 @@ foreign lib {
 	@(link_name="ImGui_GetIDWithSeedStr")   GetIDWithSeedStr   :: proc(str_id_begin: cstring, str_id_end: cstring, seed: ID) -> ID ---
 	@(link_name="ImGui_GetIDWithSeed")      GetIDWithSeed      :: proc(n: c.int, seed: ID) -> ID                                   ---
 	// Basic Helpers for widget code
-	@(link_name="ImGui_ItemSize")                 ItemSize                 :: proc(size: Vec2, text_baseline_y: f32 = -1.0)                                            ---
-	@(link_name="ImGui_ItemSizeImRect")           ItemSizeImRect           :: proc(bb: Rect, text_baseline_y: f32 = -1.0)                                              --- // FIXME: This is a misleading API since we expect CursorPos to be bb.Min.
-	@(link_name="ImGui_ItemAdd")                  ItemAdd                  :: proc(bb: Rect, id: ID, nav_bb: ^Rect = nil, extra_flags: ItemFlags = {}) -> bool         ---
-	@(link_name="ImGui_ItemHoverable")            ItemHoverable            :: proc(bb: Rect, id: ID, item_flags: ItemFlags) -> bool                                    ---
-	@(link_name="ImGui_IsWindowContentHoverable") IsWindowContentHoverable :: proc(window: ^Window, flags: HoveredFlags = {}) -> bool                                  ---
-	@(link_name="ImGui_IsClippedEx")              IsClippedEx              :: proc(bb: Rect, id: ID) -> bool                                                           ---
-	@(link_name="ImGui_SetLastItemData")          SetLastItemData          :: proc(item_id: ID, item_flags: ItemFlags, status_flags: ItemStatusFlags, item_rect: Rect) ---
-	@(link_name="ImGui_CalcItemSize")             CalcItemSize             :: proc(size: Vec2, default_w: f32, default_h: f32) -> Vec2                                 ---
-	@(link_name="ImGui_CalcWrapWidthForPos")      CalcWrapWidthForPos      :: proc(pos: Vec2, wrap_pos_x: f32) -> f32                                                  ---
-	@(link_name="ImGui_PushMultiItemsWidths")     PushMultiItemsWidths     :: proc(components: c.int, width_full: f32)                                                 ---
-	@(link_name="ImGui_ShrinkWidths")             ShrinkWidths             :: proc(items: ^ShrinkWidthItem, count: c.int, width_excess: f32)                           ---
+	@(link_name="ImGui_ItemSize")                  ItemSize                  :: proc(size: Vec2, text_baseline_y: f32 = -1.0)                                                           ---
+	@(link_name="ImGui_ItemSizeImRect")            ItemSizeImRect            :: proc(bb: Rect, text_baseline_y: f32 = -1.0)                                                             --- // FIXME: This is a misleading API since we expect CursorPos to be bb.Min.
+	@(link_name="ImGui_ItemAdd")                   ItemAdd                   :: proc(bb: Rect, id: ID, nav_bb: ^Rect = nil, extra_flags: ItemFlags = {}) -> bool                        ---
+	@(link_name="ImGui_ItemHoverable")             ItemHoverable             :: proc(bb: Rect, id: ID, item_flags: ItemFlags) -> bool                                                   ---
+	@(link_name="ImGui_IsWindowContentHoverable")  IsWindowContentHoverable  :: proc(window: ^Window, flags: HoveredFlags = {}) -> bool                                                 ---
+	@(link_name="ImGui_IsClippedEx")               IsClippedEx               :: proc(bb: Rect, id: ID) -> bool                                                                          ---
+	@(link_name="ImGui_SetLastItemData")           SetLastItemData           :: proc(item_id: ID, item_flags: ItemFlags, status_flags: ItemStatusFlags, item_rect: Rect)                ---
+	@(link_name="ImGui_CalcItemSize")              CalcItemSize              :: proc(size: Vec2, default_w: f32, default_h: f32) -> Vec2                                                ---
+	@(link_name="ImGui_CalcWrapWidthForPos")       CalcWrapWidthForPos       :: proc(pos: Vec2, wrap_pos_x: f32) -> f32                                                                 ---
+	@(link_name="ImGui_PushMultiItemsWidths")      PushMultiItemsWidths      :: proc(components: c.int, width_full: f32)                                                                ---
+	@(link_name="ImGui_ShrinkWidths")              ShrinkWidths              :: proc(items: ^ShrinkWidthItem, count: c.int, width_excess: f32, width_min: f32)                          ---
+	@(link_name="ImGui_CalcClipRectVisibleItemsY") CalcClipRectVisibleItemsY :: proc(clip_rect: Rect, pos: Vec2, items_height: f32, out_visible_start: ^c.int, out_visible_end: ^c.int) ---
 	// Parameter stacks (shared)
 	@(link_name="ImGui_GetStyleVarInfo")               GetStyleVarInfo               :: proc(idx: StyleVar) -> ^StyleVarInfo ---
 	@(link_name="ImGui_BeginDisabledOverrideReenable") BeginDisabledOverrideReenable :: proc()                               ---
@@ -2883,11 +2912,13 @@ foreign lib {
 	@(link_name="ImGui_PopFocusScope")        PopFocusScope        :: proc()       ---
 	@(link_name="ImGui_GetCurrentFocusScope") GetCurrentFocusScope :: proc() -> ID --- // Focus scope we are outputting into, set by PushFocusScope()
 	// Drag and Drop
-	@(link_name="ImGui_IsDragDropActive")               IsDragDropActive               :: proc() -> bool                       ---
-	@(link_name="ImGui_BeginDragDropTargetCustom")      BeginDragDropTargetCustom      :: proc(bb: Rect, id: ID) -> bool       ---
-	@(link_name="ImGui_ClearDragDrop")                  ClearDragDrop                  :: proc()                               ---
-	@(link_name="ImGui_IsDragDropPayloadBeingAccepted") IsDragDropPayloadBeingAccepted :: proc() -> bool                       ---
-	@(link_name="ImGui_RenderDragDropTargetRect")       RenderDragDropTargetRect       :: proc(bb: Rect, item_clip_rect: Rect) ---
+	@(link_name="ImGui_IsDragDropActive")                IsDragDropActive                :: proc() -> bool                                       ---
+	@(link_name="ImGui_BeginDragDropTargetCustom")       BeginDragDropTargetCustom       :: proc(bb: Rect, id: ID) -> bool                       ---
+	@(link_name="ImGui_BeginDragDropTargetViewport")     BeginDragDropTargetViewport     :: proc(viewport: ^Viewport, p_bb: ^Rect = nil) -> bool ---
+	@(link_name="ImGui_ClearDragDrop")                   ClearDragDrop                   :: proc()                                               ---
+	@(link_name="ImGui_IsDragDropPayloadBeingAccepted")  IsDragDropPayloadBeingAccepted  :: proc() -> bool                                       ---
+	@(link_name="ImGui_RenderDragDropTargetRectForItem") RenderDragDropTargetRectForItem :: proc(bb: Rect)                                       ---
+	@(link_name="ImGui_RenderDragDropTargetRectEx")      RenderDragDropTargetRectEx      :: proc(draw_list: ^DrawList, bb: Rect)                 ---
 	// Typing-Select API
 	// (provide Windows Explorer style "select items by typing partial name" + "cycle through items by typing same letter" feature)
 	// (this is currently not documented nor used by main library, but should work. See "widgets_typingselect" in imgui_test_suite for usage code. Please let us know if you use this!)
@@ -2973,6 +3004,8 @@ foreign lib {
 	@(link_name="ImGui_TableSettingsFindByID")           TableSettingsFindByID           :: proc(id: ID) -> ^TableSettings                       ---
 	// Tab Bars
 	@(link_name="ImGui_GetCurrentTabBar")                                 GetCurrentTabBar                                 :: proc() -> ^TabBar                                                                                                                                                                                           ---
+	@(link_name="ImGui_TabBarFindByID")                                   TabBarFindByID                                   :: proc(id: ID) -> ^TabBar                                                                                                                                                                                     ---
+	@(link_name="ImGui_TabBarRemove")                                     TabBarRemove                                     :: proc(tab_bar: ^TabBar)                                                                                                                                                                                      ---
 	@(link_name="ImGui_BeginTabBarEx")                                    BeginTabBarEx                                    :: proc(tab_bar: ^TabBar, bb: Rect, flags: TabBarFlags) -> bool                                                                                                                                                ---
 	@(link_name="ImGui_TabBarFindTabByID")                                TabBarFindTabByID                                :: proc(tab_bar: ^TabBar, tab_id: ID) -> ^TabItem                                                                                                                                                              ---
 	@(link_name="ImGui_TabBarFindTabByOrder")                             TabBarFindTabByOrder                             :: proc(tab_bar: ^TabBar, order: c.int) -> ^TabItem                                                                                                                                                            ---
@@ -3127,7 +3160,7 @@ foreign lib {
 	@(link_name="ImGui_DebugRenderViewportThumbnail")           DebugRenderViewportThumbnail                 :: proc(draw_list: ^DrawList, viewport: ^ViewportP, bb: Rect)                                                                                                       ---
 	@(link_name="cImFontAtlasGetFontLoaderForStbTruetype")      cImFontAtlasGetFontLoaderForStbTruetype      :: proc() -> ^FontLoader                                                                                                                                            ---
 	@(link_name="cImFontAtlasRectId_GetIndex")                  cImFontAtlasRectId_GetIndex                  :: proc(id: FontAtlasRectId) -> c.int                                                                                                                               ---
-	@(link_name="cImFontAtlasRectId_GetGeneration")             cImFontAtlasRectId_GetGeneration             :: proc(id: FontAtlasRectId) -> c.int                                                                                                                               ---
+	@(link_name="cImFontAtlasRectId_GetGeneration")             cImFontAtlasRectId_GetGeneration             :: proc(id: FontAtlasRectId) -> c.uint                                                                                                                              ---
 	@(link_name="cImFontAtlasRectId_Make")                      cImFontAtlasRectId_Make                      :: proc(index_idx: c.int, gen_idx: c.int) -> FontAtlasRectId                                                                                                        ---
 	@(link_name="cImFontAtlasBuildInit")                        cImFontAtlasBuildInit                        :: proc(atlas: ^FontAtlas)                                                                                                                                          ---
 	@(link_name="cImFontAtlasBuildDestroy")                     cImFontAtlasBuildDestroy                     :: proc(atlas: ^FontAtlas)                                                                                                                                          ---
