@@ -1,7 +1,7 @@
 # Odin ImGui
 
 ## Notice for this repo!
-- This is a modified version of the Odim Imgui bindings by L4. The changes are to add SDL3 support and update to imgui version 1.92.1.
+- This is a modified version of the Odin Imgui bindings by L4. The changes are to add SDL3 support and update to imgui version 1.92.4.
 - I have enabled #define IMGUI_DISABLE_OBSOLETE_FUNCTIONS in imconfig.h which is required for the dx12 imgui implementation to compile and run. 
 
 
